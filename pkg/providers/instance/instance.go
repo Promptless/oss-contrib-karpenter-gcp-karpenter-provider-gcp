@@ -147,7 +147,10 @@ func NewProvider(clusterName, clusterLocation, region, projectID, defaultService
 	}
 }
 
-func (p *DefaultProvider) waitOperationDone(ctx context.Context, zone, operationName string) error {
+// waitOperationDone polls a zone operation to completion and returns the terminal
+// operation so its numeric resource ID can be used before falling back to the
+// insert response or an ownership-checked instance read.
+func (p *DefaultProvider) waitOperationDone(ctx context.Context, zone, operationName string) (*compute.Operation, error) {
 	waitCtx := ctx
 	cancel := func() {}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -162,28 +165,28 @@ func (p *DefaultProvider) waitOperationDone(ctx context.Context, zone, operation
 		op, err := p.computeService.ZoneOperations.Get(p.projectID, zone, operationName).Context(waitCtx).Do()
 		if err != nil {
 			if waitCtx.Err() != nil {
-				return fmt.Errorf("waiting for operation %s: %w", operationName, waitCtx.Err())
+				return nil, fmt.Errorf("waiting for operation %s: %w", operationName, waitCtx.Err())
 			}
 			if isTransientError(err) {
 				log.FromContext(ctx).V(1).Info("transient error polling operation, retrying",
 					"operation", operationName, "zone", zone, "error", err)
 				if tickErr := waitForNextTick(waitCtx, ticker); tickErr != nil {
-					return fmt.Errorf("waiting for operation %s: %w", operationName, tickErr)
+					return nil, fmt.Errorf("waiting for operation %s: %w", operationName, tickErr)
 				}
 				continue
 			}
-			return fmt.Errorf("getting operation: %w", err)
+			return nil, fmt.Errorf("getting operation: %w", err)
 		}
 
 		if op.Status == "DONE" {
 			if op.Error != nil {
-				return handleZoneOperationError(op)
+				return nil, handleZoneOperationError(op)
 			}
-			return nil
+			return op, nil
 		}
 
 		if err := waitForNextTick(waitCtx, ticker); err != nil {
-			return fmt.Errorf("waiting for operation %s: %w", operationName, err)
+			return nil, fmt.Errorf("waiting for operation %s: %w", operationName, err)
 		}
 	}
 }
@@ -460,7 +463,7 @@ func lastPathSegment(value string) string {
 	return value
 }
 
-func (p *DefaultProvider) adoptExistingInstance(ctx context.Context, existingInstance *compute.Instance, capacityType string) *Instance {
+func (p *DefaultProvider) adoptExistingInstance(ctx context.Context, existingInstance *compute.Instance, numericID uint64, capacityType string) *Instance {
 	zone := lastPathSegment(existingInstance.Zone)
 	machineType := lastPathSegment(existingInstance.MachineType)
 
@@ -468,6 +471,7 @@ func (p *DefaultProvider) adoptExistingInstance(ctx context.Context, existingIns
 	return &Instance{
 		InstanceID:   existingInstance.Name,
 		Name:         existingInstance.Name,
+		NumericID:    numericID,
 		Type:         machineType,
 		Location:     zone,
 		ProjectID:    p.projectID,
@@ -503,7 +507,11 @@ func (p *DefaultProvider) Adopt(ctx context.Context, nodeClaim *karpv1.NodeClaim
 	if err != nil || existing == nil {
 		return nil, err
 	}
-	return p.adoptExistingInstance(ctx, existing, resolveCapacityType(existing.Scheduling)), nil
+	numericID, err := adoptedNumericID(existing, nodeClaim)
+	if err != nil {
+		return nil, cloudprovider.NewInsufficientCapacityError(err)
+	}
+	return p.adoptExistingInstance(ctx, existing, numericID, resolveCapacityType(existing.Scheduling)), nil
 }
 
 func (p *DefaultProvider) Create(ctx context.Context, nodeClass *v1alpha1.GCENodeClass, nodeClaim *karpv1.NodeClaim, instanceTypes []*cloudprovider.InstanceType) (*Instance, error) {
@@ -516,14 +524,16 @@ func (p *DefaultProvider) Create(ctx context.Context, nodeClass *v1alpha1.GCENod
 	launchInstanceTypes, rejectedConfigurable := instanceTypesForLaunch(nodeClaim, instanceTypes)
 
 	// Check for an instance in any zone before validating launch candidates so earlier attempts are adopted.
-	if existingInstance, err := p.Adopt(ctx, nodeClaim); err != nil {
-		log.FromContext(ctx).Error(err, "failed to check if instance exists in region", "nodeClaim", nodeClaim.Name)
-	} else if existingInstance != nil {
+	existingInstance, err := p.adoptEarlierInstance(ctx, nodeClaim)
+	if err != nil {
+		return nil, err
+	}
+	if existingInstance != nil {
 		return existingInstance, nil
 	}
 
 	// Earlier VMs must be adopted before current image availability can reject a new launch.
-	instanceTypes, err := resolveLaunchInstanceTypes(nodeClass, launchInstanceTypes, rejectedConfigurable)
+	instanceTypes, err = resolveLaunchInstanceTypes(nodeClass, launchInstanceTypes, rejectedConfigurable)
 	if err != nil {
 		return nil, err
 	}
@@ -550,6 +560,22 @@ func (p *DefaultProvider) Create(ctx context.Context, nodeClass *v1alpha1.GCENod
 
 	joined := errors.Join(errs...)
 	return nil, fmt.Errorf("failed to create instance after trying all instance types: %w", joined)
+}
+
+// adoptEarlierInstance returns a VM an earlier attempt launched for this claim.
+// A transient discovery failure is logged and treated as unknown, but an
+// ownership conflict fails the create: continuing could launch a duplicate VM in
+// a zone the region-wide lookup did not cover.
+func (p *DefaultProvider) adoptEarlierInstance(ctx context.Context, nodeClaim *karpv1.NodeClaim) (*Instance, error) {
+	instance, err := p.Adopt(ctx, nodeClaim)
+	if err != nil {
+		if errors.Is(err, ErrInstanceOwnershipConflict) {
+			return nil, err
+		}
+		log.FromContext(ctx).Error(err, "failed to check if instance exists in region", "nodeClaim", nodeClaim.Name)
+		return nil, nil
+	}
+	return instance, nil
 }
 
 func resolveLaunchInstanceTypes(nodeClass *v1alpha1.GCENodeClass, instanceTypes []*cloudprovider.InstanceType, rejectedConfigurable bool) ([]*cloudprovider.InstanceType, error) {
@@ -602,9 +628,14 @@ func (p *DefaultProvider) createWithCapacityType(ctx context.Context, nodeClass 
 			"zone", zone, "projectID", p.projectID, "region", p.region, "providerID", instance.Name, "providerID", instance.Name,
 			"Labels", instance.Labels, "Tags", instance.Tags, "Status", instance.Status)
 
+		numericID, err := ownedNumericID(instance, nodeClaim)
+		if err != nil {
+			return nil, nil, err
+		}
 		created := &Instance{
 			InstanceID: instance.Name,
 			Name:       instance.Name,
+			NumericID:  numericID,
 			// Refer to https://github.com/karpenter-gcp/karpenter-provider-gcp/pull/45#discussion_r2115586327
 			// In this develop period, we are using a static instance type to avoid high cost of creating a new instance type for each node claim.
 			// Type:         instanceType.Name,
@@ -678,6 +709,9 @@ func (p *DefaultProvider) getOrCreateInstance(ctx context.Context, nodeClaim *ka
 			return nil, "", false, fmt.Errorf("failed to check if instance exists: %w", err)
 		}
 		if exists {
+			if _, err := adoptedNumericID(existing, nodeClaim); err != nil {
+				return nil, "", false, cloudprovider.NewInsufficientCapacityError(err)
+			}
 			if candidate != zone {
 				log.FromContext(ctx).Info("adopting instance from an earlier attempt instead of creating a duplicate in another zone",
 					"instanceName", instanceName, "existingZone", candidate, "selectedZone", zone)
@@ -704,6 +738,9 @@ func (p *DefaultProvider) createInstanceWithPodRanges(ctx context.Context, nodeC
 
 		result, err := p.insertInstance(ctx, zone, rangeName, instance)
 		if err == nil {
+			// insertInstance only succeeds with the created VM's numeric instance ID,
+			// so a launched claim can always be bound to its incarnation.
+			instance.Id = result.targetID
 			return instance, zone, false, nil
 		}
 
@@ -740,6 +777,8 @@ type instanceInsertResult struct {
 	insufficientCapacity bool
 	rejectedPodRange     bool
 	failureMessage       string
+	// targetID is the numeric instance ID reported by the completed insert.
+	targetID uint64
 }
 
 func (p *DefaultProvider) insertInstance(ctx context.Context, zone, rangeName string, instance *compute.Instance) (instanceInsertResult, error) {
@@ -749,10 +788,19 @@ func (p *DefaultProvider) insertInstance(ctx context.Context, zone, rangeName st
 		result.details, result.insufficientCapacity = extractInsertInsufficientCapacityDetails(err)
 		result.rejectedPodRange = isRejectedPodRange(err, rangeName)
 	} else {
-		err = p.waitOperationDone(ctx, zone, op.Name)
 		result.failureMessage = "failed to wait for operation to be done"
+		terminal, waitErr := p.waitOperationDone(ctx, zone, op.Name)
+		err = waitErr
 		if capacityErr, ok := errors.AsType[*insufficientCapacityError](err); ok {
 			result.details, result.insufficientCapacity = capacityErr.details, true
+		}
+		if err == nil {
+			// GCE reports the numeric ID of the created VM as the operation's target ID.
+			result.targetID = terminal.TargetId
+			if result.targetID == 0 {
+				err = fmt.Errorf("insert operation %s reported no target ID", op.Name)
+				result.failureMessage = "created instance has no numeric ID"
+			}
 		}
 	}
 	if result.insufficientCapacity && isQuotaExceeded(result.details) && quotaExceededTTL(ctx) == 0 {
@@ -946,6 +994,13 @@ func cheapestCompatibleZone(zones []string, reqs scheduling.Requirements, offeri
 	return cheapestZone
 }
 
+func hasOffering(offerings cloudprovider.Offerings, zone, capacityType string) bool {
+	return lo.ContainsBy(offerings, func(o *cloudprovider.Offering) bool {
+		return o.Requirements.Get(corev1.LabelTopologyZone).Has(zone) &&
+			o.Requirements.Get(karpv1.CapacityTypeLabelKey).Has(capacityType)
+	})
+}
+
 func (p *DefaultProvider) selectZone(ctx context.Context, nodeClaim *karpv1.NodeClaim,
 	instanceType *cloudprovider.InstanceType, capacityType string,
 ) (string, error) {
@@ -974,6 +1029,15 @@ func (p *DefaultProvider) selectZone(ctx context.Context, nodeClaim *karpv1.Node
 	if len(zones) == 0 {
 		return "", cloudprovider.NewInsufficientCapacityError(
 			fmt.Errorf("all zones exhausted for instance type %s", instanceType.Name))
+	}
+
+	// A cluster location can lack this machine type, in which case it has no offering there.
+	zones = lo.Filter(zones, func(z string, _ int) bool {
+		return hasOffering(instanceType.Offerings, z, capacityType)
+	})
+	if len(zones) == 0 {
+		return "", cloudprovider.NewInsufficientCapacityError(
+			fmt.Errorf("instance type %s has no %s offering in the eligible zones", instanceType.Name, capacityType))
 	}
 
 	// For on-demand, randomly select a zone from those that satisfy the requirement,
@@ -1331,13 +1395,16 @@ func (p *DefaultProvider) setupInstanceMetadata(ctx context.Context, sourceMetad
 	patchHugepagesKubeEnv(target, nodeClass)
 	patchSwapKubeEnv(target, nodeClass, swapGiB)
 	patchGPUSharingKubeEnv(target, nodeClass, isGPUInstance)
+	var kubeReservedMemory string
 	target.UpdateKubeletConfig(func(config *kubeletconfig.KubeletConfiguration) {
 		applyInstanceTypeKubeReserved(config, instanceType)
 		applyShutdownKubeletDefaults(config, provisioningModel)
 		applyNodeClassKubeletConfig(config, nodeClass.Spec.KubeletConfiguration)
 		applyBootDiskSwapKubeletDefaults(config, nodeClass)
 		applyBootDiskSwapReservation(config, instanceType, swapGiB)
+		kubeReservedMemory = config.KubeReserved["memory"]
 	})
+	patchMachineSizedInstallableArgs(target, instanceType.Name, kubeReservedMemory)
 	p.buildTargetMetadata(ctx, target, sourceMetadata, nodeClass, instanceType, nodeClaim, provisioningModel, isGPUInstance)
 	patchLocalSSDMetadata(target, nodeClass, ssdCount)
 
@@ -1345,7 +1412,7 @@ func (p *DefaultProvider) setupInstanceMetadata(ctx context.Context, sourceMetad
 }
 
 func (p *DefaultProvider) buildTargetMetadata(ctx context.Context, target *metadata.InstanceMetadata, sourceMetadata *compute.Metadata, nodeClass *v1alpha1.GCENodeClass, instanceType *cloudprovider.InstanceType, nodeClaim *karpv1.NodeClaim, provisioningModel string, isGPUInstance bool) {
-	inheritedKubeLabels, inheritedRegistrationLabels := inheritedReadinessLabels(sourceMetadata)
+	inheritedKubeLabels, inheritedRegistrationLabels := inheritedBootstrapLabels(sourceMetadata)
 	kubeLabels := p.bootstrapKubeLabels(nodeClass, nodeClaim)
 	registrationLabels := p.bootstrapKubeEnvLabels(nodeClass, nodeClaim)
 	mergeMissingLabels(kubeLabels, inheritedKubeLabels)
@@ -1438,7 +1505,7 @@ func instanceFamily(instanceType *cloudprovider.InstanceType) string {
 	return ""
 }
 
-func inheritedReadinessLabels(sourceMetadata *compute.Metadata) (map[string]string, map[string]string) {
+func inheritedBootstrapLabels(sourceMetadata *compute.Metadata) (map[string]string, map[string]string) {
 	values := map[string]string{}
 	if sourceMetadata != nil {
 		for _, item := range sourceMetadata.Items {
@@ -1448,12 +1515,12 @@ func inheritedReadinessLabels(sourceMetadata *compute.Metadata) (map[string]stri
 			values[item.Key] = ptr.Deref(item.Value, "")
 		}
 	}
-	return filterReadinessLabels(parseLabelString(values[metadata.KubeLabelsKey])), filterReadinessLabels(nodeLabelsFromKubeEnv(values[metadata.KubeEnvKey]))
+	return filterInheritedLabels(parseLabelString(values[metadata.KubeLabelsKey])), filterInheritedLabels(nodeLabelsFromKubeEnv(values[metadata.KubeEnvKey]))
 }
 
-func filterReadinessLabels(labels map[string]string) map[string]string {
+func filterInheritedLabels(labels map[string]string) map[string]string {
 	filtered := map[string]string{}
-	for _, key := range v1alpha1.GKEReadinessLabelKeys {
+	for _, key := range v1alpha1.GKEInheritedLabelKeys {
 		if value, ok := labels[key]; ok {
 			filtered[key] = value
 		}
@@ -1707,6 +1774,11 @@ func (p *DefaultProvider) setupInstanceLabels(instance *compute.Instance, nodeCl
 	// Do not set goog-k8s-node-pool-name. That is GKE-managed node pool identity;
 	// Karpenter ownership is tracked with karpenter.sh/nodepool instead.
 	instance.Labels[utils.SanitizeGCELabelValue(v1alpha1.LabelInstanceLocalSsdCount)] = strconv.Itoa(ssdCount)
+	// Records which NodeClaim this VM was launched for. It is an ownership
+	// association under trusted provisioning IAM, not proof of who runs on the VM.
+	if uid := string(nodeClaim.UID); uid != "" {
+		instance.Labels[utils.SanitizeGCELabelValue(utils.LabelNodeClaimUIDKey)] = uid
+	}
 }
 
 // karpenterGCEIdentityLabels returns the Karpenter ownership and cluster labels shared by

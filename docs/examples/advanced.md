@@ -99,12 +99,14 @@ When `kubeReserved` does not set `cpu` or `memory`, Karpenter reserves what GKE 
 
 | Bootstrap release                               | Memory                                                                                                | CPU                                                        |
 |-------------------------------------------------|-------------------------------------------------------------------------------------------------------|------------------------------------------------------------|
-| Before `1.37.2-gke.1325000`, or not in GKE form | Tiered percentages of machine memory, then 100 MiB eviction threshold                                 | Tiered percentages of vCPUs                                |
-| `1.37.2-gke.1325000` or later                   | The lower of the earlier tiers and `15 MiB × maxPods + BaseOverhead`, then 100 MiB eviction threshold | Earlier tiers, capped at 1000m; shared-core E2 stays 1060m |
+| Before `1.36.6-gke.1146000`, or not in GKE form | Tiered percentages of machine memory, then 100 MiB eviction threshold                                 | Tiered percentages of vCPUs                                |
+| `1.36.6-gke.1146000` or later, including 1.37   | The lower of the earlier tiers and `15 MiB × maxPods + BaseOverhead`, then 100 MiB eviction threshold | Earlier tiers, capped at 1000m; shared-core E2 stays 1060m |
 
 `BaseOverhead` is 500 MiB for `ContainerOptimizedOS` and 700 MiB for `Ubuntu`, and `maxPods` is `kubeletConfiguration.maxPods` (default 110). Node classes with the `Custom` image family, such as raw image IDs without `spec.imageFamily`, keep the earlier formula. The release is chosen per instance type from the same image the node launches with, so the scheduler's allocatable estimate matches the node's kubelet reservation. See [GKE node sizing](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/plan-node-sizes#memory_and_cpu_reservations).
 
 `kubeletConfiguration.kubeReserved` `cpu` and `memory` are the equivalent of GKE's [`reservedResourcesConfig`](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/node-system-config#system-resource-reservations) (`memoryReservedMib`, `cpuReservedMillicore`), so there is no separate field for it. They replace the default for the key they set. Unlike GKE, Karpenter does not require the value to be at least the default or below 50% of node capacity. GKE's documentation does not say whether `memoryReservedMib` includes the 100 MiB eviction threshold, which Karpenter models separately from `kubeReserved`; confirm the effective allocatable on a node before copying a GKE value.
+
+When the bootstrap pool runs GKE `1.36.6-gke.1146000` or later, the node also protects the `kubeReserved` `memory` value from reclaim for system processes such as the container runtime (`memory.min` on `system.slice`). Karpenter sets this protection from each node's own `kubeReserved` `memory`, so it matches the memory the kubelet withholds from pods. Karpenter does not cap the value. A `memory` reservation close to the machine's memory leaves little reclaimable memory, and the node can run out of memory during boot.
 
 When you set a partial `kubeReserved` (for example, only `cpu`), Karpenter preserves provider-computed defaults for unspecified keys like `ephemeral-storage` based on boot disk size.
 

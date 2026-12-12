@@ -598,6 +598,39 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func TestInventoryDoesNotRecordLaunchIncarnation(t *testing.T) {
+	t.Parallel()
+	provider := newFakeComputeProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/projects/test-project/regions/us-central1":
+			writeJSON(w, &compute.Region{Zones: []string{"zones/us-central1-a"}})
+		case "/projects/test-project/zones/us-central1-a/instances":
+			writeJSON(w, &compute.InstanceList{Items: []*compute.Instance{{
+				Name: "legacy-node", Id: 987654321, MachineType: "machineTypes/e2-standard-2", Status: "RUNNING",
+				Labels: map[string]string{
+					utils.SanitizeGCELabelValue(utils.LabelNodePoolKey):     "test-pool",
+					utils.SanitizeGCELabelValue(utils.LabelGCENodeClassKey): "test-class",
+					utils.SanitizeGCELabelValue(utils.LabelClusterNameKey):  "test-cluster",
+				},
+			}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	provider.clusterName = "test-cluster"
+
+	instances, err := provider.List(context.Background())
+	require.NoError(t, err)
+	require.Len(t, instances, 1, "legacy VMs must remain visible for cleanup")
+	require.Equal(t, "legacy-node", instances[0].Name)
+	require.Zero(t, instances[0].NumericID, "inventory cannot establish NodeClaim ownership")
+	provider.instanceCache.Flush()
+	found, err := provider.Get(context.Background(), "gce://test-project/us-central1-a/legacy-node")
+	require.NoError(t, err)
+	require.Equal(t, "legacy-node", found.Name)
+	require.Zero(t, found.NumericID, "Get must not turn an inventory ID into a trusted launch record")
+}
+
 func metadataValue(meta *compute.Metadata, key string) string {
 	for _, item := range meta.Items {
 		if item.Key == key {
@@ -611,10 +644,11 @@ const gpuTaintValue = "nvidia.com/gpu=present:NoSchedule"
 
 func TestSetupInstanceMetadata_RebuildsLabelsAndTaintsFromTarget(t *testing.T) {
 	p := &DefaultProvider{}
-	// Source template with bootstrap pool labels (dropped) and readiness gates (inherited).
+	// Source template with bootstrap pool labels (dropped) and GKE bootstrap labels (inherited).
 	const srcLabels = "cloud.google.com/gke-nodepool=bootstrap,workload=karpenter,max-pods-per-node=110," +
 		"node.kubernetes.io/masq-agent-ds-ready=true,cloud.google.com/gke-netd-ready=true," +
-		"addon.gke.io/node-local-dns-ds-ready=true,iam.gke.io/gke-metadata-server-enabled=true"
+		"addon.gke.io/node-local-dns-ds-ready=true,iam.gke.io/gke-metadata-server-enabled=true," +
+		"cloud.google.com/gke-gcfs=true,cloud.google.com/gke-image-streaming=true"
 	meta := &compute.Metadata{Items: []*compute.MetadataItems{
 		{Key: "kube-labels", Value: ptr.To(srcLabels)},
 		{Key: "kube-env", Value: ptr.To(requiredSourceKubeEnv + "KUBELET_ARGS: --v=2 --max-pods=110 --node-labels=" + srcLabels + " --register-with-taints=dedicated=karpenter:NoSchedule\n")},
@@ -658,10 +692,14 @@ func TestSetupInstanceMetadata_RebuildsLabelsAndTaintsFromTarget(t *testing.T) {
 	require.Contains(t, kubeLabels, v1alpha1.LabelGKEReadinessNetdReady+"=true")
 	require.Contains(t, kubeLabels, v1alpha1.LabelGKEReadinessNodeLocalDNSReady+"=true")
 	require.Contains(t, kubeLabels, v1alpha1.LabelGKEReadinessMetadataServerEnabled+"=true")
+	require.Contains(t, kubeLabels, v1alpha1.LabelGKEGCFS+"=true")
+	require.Contains(t, kubeLabels, v1alpha1.LabelGKEImageStreaming+"=true")
 	require.Contains(t, kubeEnv, v1alpha1.LabelGKEReadinessMasqAgentReady+"=true")
 	require.Contains(t, kubeEnv, v1alpha1.LabelGKEReadinessNetdReady+"=true")
 	require.Contains(t, kubeEnv, v1alpha1.LabelGKEReadinessNodeLocalDNSReady+"=true")
 	require.Contains(t, kubeEnv, v1alpha1.LabelGKEReadinessMetadataServerEnabled+"=true")
+	require.Contains(t, kubeEnv, v1alpha1.LabelGKEGCFS+"=true")
+	require.Contains(t, kubeEnv, v1alpha1.LabelGKEImageStreaming+"=true")
 	require.NotContains(t, kubeLabels, v1alpha1.LabelGKEReadinessKubeProxyReady)
 	require.NotContains(t, kubeEnv, v1alpha1.LabelGKEReadinessKubeProxyReady)
 	require.Contains(t, kubeLabels, karpv1.NodeRegisteredLabelKey+"=true")
@@ -728,7 +766,7 @@ func TestDelete_IssuesDeleteWhenInstanceIsRunning(t *testing.T) {
 	p := newFakeComputeProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			deleteCalled = true
-			writeJSON(w, &compute.Operation{Name: "op-123", Status: "DONE"})
+			writeJSON(w, &compute.Operation{Name: "op-123", Status: "DONE", TargetId: 1001})
 			return
 		}
 		writeJSON(w, &compute.Instance{Name: "karpenter-node1", Status: InstanceStatusRunning})
@@ -850,6 +888,7 @@ func TestAdoptExistingInstance_PopulatesFieldsFromGCEInstance(t *testing.T) {
 	p := &DefaultProvider{projectID: "my-project"}
 
 	gceInstance := &compute.Instance{
+		Id:                4567,
 		Name:              "karpenter-test-node",
 		Zone:              "https://www.googleapis.com/compute/v1/projects/my-project/zones/us-west4-a",
 		MachineType:       "https://www.googleapis.com/compute/v1/projects/my-project/zones/us-west4-a/machineTypes/n2-standard-8",
@@ -869,9 +908,15 @@ func TestAdoptExistingInstance_PopulatesFieldsFromGCEInstance(t *testing.T) {
 		},
 	}
 
-	result := p.adoptExistingInstance(ctx, gceInstance, karpv1.CapacityTypeSpot)
+	nodeClaim := &karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "test-node", UID: "claim-uid"}}
+	gceInstance.Labels[utils.SanitizeGCELabelValue(utils.LabelNodeClaimUIDKey)] = string(nodeClaim.UID)
+
+	numericID, err := ownedNumericID(gceInstance, nodeClaim)
+	require.NoError(t, err)
+	result := p.adoptExistingInstance(ctx, gceInstance, numericID, karpv1.CapacityTypeSpot)
 
 	require.Equal(t, "karpenter-test-node", result.InstanceID)
+	require.Equal(t, uint64(4567), result.NumericID, "the adopted VM incarnation must be recorded")
 	require.Equal(t, "karpenter-test-node", result.Name)
 	require.Equal(t, "us-west4-a", result.Location, "zone URL should be trimmed to zone name")
 	require.Equal(t, "n2-standard-8", result.Type, "machineType URL should be trimmed to type name")
@@ -905,7 +950,7 @@ func TestAdoptExistingInstance_UsesActualStatusNotProvisioning(t *testing.T) {
 				Status:            status,
 				CreationTimestamp: "2025-10-31T11:09:17Z",
 			}
-			result := p.adoptExistingInstance(ctx, gceInstance, karpv1.CapacityTypeOnDemand)
+			result := p.adoptExistingInstance(ctx, gceInstance, 0, karpv1.CapacityTypeOnDemand)
 			require.Equal(t, status, result.Status)
 		})
 	}
@@ -1061,6 +1106,125 @@ func TestSelectZone_SpotReturnsICEWhenAllZonesUnavailable(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, cloudprovider.IsInsufficientCapacityError(err),
 		"should return InsufficientCapacityError when all zones are exhausted for spot")
+}
+
+func zonalOffering(capacityType, zone string) *cloudprovider.Offering {
+	return &cloudprovider.Offering{
+		Available: true,
+		Price:     1.0,
+		Requirements: scheduling.NewRequirements(
+			scheduling.NewRequirement(karpv1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, capacityType),
+			scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, zone),
+		),
+	}
+}
+
+// A cluster can span zones where a machine type is not offered. The instance type
+// then has no offering in that zone, and GCE rejects an insert there.
+func TestSelectZone_OnlyPicksZonesTheInstanceTypeIsOfferedIn(t *testing.T) {
+	t.Parallel()
+
+	for _, capacityType := range []string{karpv1.CapacityTypeOnDemand, karpv1.CapacityTypeSpot} {
+		t.Run(capacityType, func(t *testing.T) {
+			t.Parallel()
+
+			p := &DefaultProvider{
+				gkeProvider:          &fakeGKEProvider{zones: []string{"us-central1-a", "us-central1-b", "us-central1-c"}},
+				unavailableOfferings: unavailableofferings.NewUnavailableOfferings(),
+			}
+			instanceType := &cloudprovider.InstanceType{
+				Name:      "t2a-standard-2",
+				Offerings: cloudprovider.Offerings{zonalOffering(capacityType, "us-central1-a")},
+			}
+
+			// On-demand zone choice is random, so repeat to make an unoffered pick all but certain to show.
+			for range 100 {
+				zone, err := p.selectZone(context.Background(), &karpv1.NodeClaim{}, instanceType, capacityType)
+				require.NoError(t, err)
+				require.Equal(t, "us-central1-a", zone)
+			}
+		})
+	}
+}
+
+func TestSelectZone_ReturnsICEWhenCapacityTypeIsNotOfferedInAnyClusterZone(t *testing.T) {
+	t.Parallel()
+
+	for _, capacityType := range []string{karpv1.CapacityTypeOnDemand, karpv1.CapacityTypeSpot} {
+		t.Run(capacityType, func(t *testing.T) {
+			t.Parallel()
+
+			p := &DefaultProvider{
+				gkeProvider:          &fakeGKEProvider{zones: []string{"us-central1-b", "us-central1-c"}},
+				unavailableOfferings: unavailableofferings.NewUnavailableOfferings(),
+			}
+			instanceType := &cloudprovider.InstanceType{
+				Name:      "t2a-standard-2",
+				Offerings: cloudprovider.Offerings{zonalOffering(capacityType, "us-central1-f")},
+			}
+
+			zone, err := p.selectZone(context.Background(), &karpv1.NodeClaim{}, instanceType, capacityType)
+			require.True(t, cloudprovider.IsInsufficientCapacityError(err), "zone=%q err=%v", zone, err)
+		})
+	}
+}
+
+// An offering for one capacity type says nothing about the other: the zone must
+// offer the type for the capacity type being launched.
+func TestSelectZone_IgnoresOfferingsOfTheOtherCapacityType(t *testing.T) {
+	t.Parallel()
+
+	for capacityType, other := range map[string]string{
+		karpv1.CapacityTypeOnDemand: karpv1.CapacityTypeSpot,
+		karpv1.CapacityTypeSpot:     karpv1.CapacityTypeOnDemand,
+	} {
+		t.Run(capacityType, func(t *testing.T) {
+			t.Parallel()
+
+			p := &DefaultProvider{
+				gkeProvider:          &fakeGKEProvider{zones: []string{"us-central1-a", "us-central1-b"}},
+				unavailableOfferings: unavailableofferings.NewUnavailableOfferings(),
+			}
+			instanceType := &cloudprovider.InstanceType{
+				Name: "t2a-standard-2",
+				Offerings: cloudprovider.Offerings{
+					zonalOffering(other, "us-central1-a"),
+					zonalOffering(other, "us-central1-b"),
+				},
+			}
+
+			zone, err := p.selectZone(context.Background(), &karpv1.NodeClaim{}, instanceType, capacityType)
+			require.True(t, cloudprovider.IsInsufficientCapacityError(err), "zone=%q err=%v", zone, err)
+		})
+	}
+}
+
+// Offering.Available is a snapshot of the ICE cache taken when the instance type was
+// built. selectZone reads the live cache, so a stale Available=false must not hide a
+// zone whose ICE entry has expired.
+func TestSelectZone_UnavailableOfferingStillCountsAsOffered(t *testing.T) {
+	t.Parallel()
+
+	for _, capacityType := range []string{karpv1.CapacityTypeOnDemand, karpv1.CapacityTypeSpot} {
+		t.Run(capacityType, func(t *testing.T) {
+			t.Parallel()
+
+			p := &DefaultProvider{
+				gkeProvider:          &fakeGKEProvider{zones: []string{"us-central1-a", "us-central1-b"}},
+				unavailableOfferings: unavailableofferings.NewUnavailableOfferings(),
+			}
+			offering := zonalOffering(capacityType, "us-central1-a")
+			offering.Available = false
+			instanceType := &cloudprovider.InstanceType{
+				Name:      "t2a-standard-2",
+				Offerings: cloudprovider.Offerings{offering},
+			}
+
+			zone, err := p.selectZone(context.Background(), &karpv1.NodeClaim{}, instanceType, capacityType)
+			require.NoError(t, err)
+			require.Equal(t, "us-central1-a", zone)
+		})
+	}
 }
 
 // amd64InstanceType returns a minimal InstanceType with amd64 architecture requirements.
@@ -1923,9 +2087,9 @@ func newFakeCreateProvider(t *testing.T, insertError func(instanceType, capacity
 				writeJSON(w, map[string]any{"error": map[string]any{"errors": []map[string]string{{"reason": reason}}}})
 				return
 			}
-			writeJSON(w, map[string]any{"name": "op-1", "status": "DONE"})
+			writeJSON(w, map[string]any{"name": "op-1", "status": "DONE", "targetId": "1001"})
 		case strings.Contains(r.URL.Path, "/operations/"):
-			writeJSON(w, map[string]any{"name": "op-1", "status": "DONE"})
+			writeJSON(w, map[string]any{"name": "op-1", "status": "DONE", "targetId": "1001"})
 		case strings.HasSuffix(r.URL.Path, "/aggregated/instances"):
 			writeJSON(w, map[string]any{})
 		default:
@@ -2877,11 +3041,12 @@ func TestWaitOperationDone_RetriesOnTransient503(t *testing.T) {
 			writeJSON(w, &googleapi.Error{Code: http.StatusServiceUnavailable, Message: "Visibility check was unavailable"})
 			return
 		}
-		writeJSON(w, &compute.Operation{Name: "op-123", Status: "DONE"})
+		writeJSON(w, &compute.Operation{Name: "op-123", Status: "DONE", TargetId: 1001})
 	}))
 
-	err := p.waitOperationDone(context.Background(), "us-central1-a", "op-123")
+	op, err := p.waitOperationDone(context.Background(), "us-central1-a", "op-123")
 	require.NoError(t, err)
+	require.Equal(t, uint64(1001), op.TargetId, "the terminal operation carries the created resource's ID")
 
 	require.Equal(t, int32(3), callCount.Load())
 }
@@ -2897,7 +3062,7 @@ func TestWaitOperationDone_FailsOnPersistent503(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 
-	err := p.waitOperationDone(ctx, "us-central1-a", "op-123")
+	_, err := p.waitOperationDone(ctx, "us-central1-a", "op-123")
 
 	require.Error(t, err)
 }
@@ -3601,7 +3766,7 @@ func TestGetOrCreateInstance_AdoptsInstanceFromEarlierAttemptZone(t *testing.T) 
 	p := newFakeComputeProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			insertCalled = true
-			writeJSON(w, &compute.Operation{Name: "op-123", Status: "DONE"})
+			writeJSON(w, &compute.Operation{Name: "op-123", Status: "DONE", TargetId: 1001})
 			return
 		}
 		if strings.Contains(r.URL.Path, "/zones/us-central1-f/instances/") {
@@ -3638,7 +3803,7 @@ func TestGetOrCreateInstance_AdoptsInstanceInSelectedZone(t *testing.T) {
 	p := newFakeComputeProvider(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			insertCalled = true
-			writeJSON(w, &compute.Operation{Name: "op-123", Status: "DONE"})
+			writeJSON(w, &compute.Operation{Name: "op-123", Status: "DONE", TargetId: 1001})
 			return
 		}
 		writeJSON(w, &compute.Instance{
