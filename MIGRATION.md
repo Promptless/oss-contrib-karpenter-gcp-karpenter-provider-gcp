@@ -34,6 +34,16 @@ Nothing changes for clusters with Shielded GKE Nodes enabled: the `kubelet-nodep
 - New VMs carry a NodeClaim UID label and the claim records the VM ID in `karpenter.k8s.gcp/instance-numeric-id`. Claims and VMs created earlier have neither, so a legacy request for them stays pending, and an unlabelled VM is no longer adopted by a new claim (`InstanceIncarnationUnknown`). There is no backfill.
 - **Not validated** on real GKE: the legacy path (it has unit tests only), certificate rotation and drain-time re-enrollment. See [Proposal 0015](proposals/0015-gce-instance-bound-csr-approval.md).
 
+### Instance type memory follows what registered nodes report
+
+Karpenter estimated each instance type's memory by subtracting `VM_MEMORY_OVERHEAD_PERCENT` from the machine type's memory, on every launch. When the estimate was too high, Karpenter kept launching the same type for a pod that did not fit on the real node, and removed each node as empty. When the estimate was too low, Karpenter never chose that type, even for a pod that would have fit.
+
+After a node registers, Karpenter now uses the memory capacity the node reports for later launches of the same instance type and boot image. A type that is too small is launched once, and later launches pick a larger type. No action is required, and existing nodes are not changed.
+
+- Until a node of that instance type and image registers, Karpenter still uses the estimate. A type the estimate understates is skipped until then.
+- GCENodeClasses that use the same image share the value, and Karpenter keeps the smallest capacity it has seen.
+- The controller keeps these values in memory for 60 days. After a restart, it reads them again from registered nodes whose image is still in the GCENodeClass `status.images`.
+
 ## v0.9.0
 
 ### Upgrading from v0.8.0 or earlier: CSR approval is restricted
