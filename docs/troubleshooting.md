@@ -80,6 +80,24 @@ To fix it, do one of the following:
 
 ---
 
+## Controller pods are not created
+
+If no Karpenter pods appear in `karpenter-system` after an install or upgrade, the pods were rejected at admission. List the rejections:
+
+```sh
+kubectl get events -n karpenter-system --field-selector reason=FailedCreate
+```
+
+The event message names the cause:
+
+- `no PriorityClass with name gmp-critical was found`: chart releases before the `system-cluster-critical` default set `controller.priorityClassName` to `gmp-critical`, which only Google Managed Service for Prometheus creates. Upgrade the chart, or set `controller.priorityClassName` to a class that exists in the cluster.
+- `insufficient quota to match these scopes`: GKE admits `system-cluster-critical` and `system-node-critical` pods outside `kube-system` only when the namespace has a ResourceQuota for those classes. Set `resourceQuota.enabled=true`, or create the quota yourself.
+- `exceeded quota`: more pods use those classes than `resourceQuota.pods` allows. Raise `resourceQuota.pods`.
+
+See [Controller PriorityClass](settings.md#controller-priorityclass).
+
+---
+
 ## GCENodeClass not becoming Ready
 
 ```sh
