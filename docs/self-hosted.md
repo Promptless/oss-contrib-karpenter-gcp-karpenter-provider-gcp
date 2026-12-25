@@ -32,14 +32,12 @@ helm upgrade karpenter "${CHARTS_REPOSITORY}/karpenter" --install --version "$CH
   --set "controller.settings.projectID=${PROJECT_ID}" \
   --set "controller.settings.clusterLocation=${REGION}" \
   --set "controller.settings.clusterName=${CLUSTER_NAME}" \
-  --set "controller.priorityClassName=system-cluster-critical" \
   --set "credentials.enabled=false" \
   --wait
 ```
 
 - **`clusterName`**: Use your distribution's exact cluster name, for example `mycluster.example.com`. Karpenter writes it verbatim to each instance's `cluster-name` metadata key, and some distributions, including kOps, reject nodes whose value doesn't match. Karpenter only manages and garbage-collects instances whose `cluster-name` metadata matches exactly.
 - **`clusterLocation`**: A zone is accepted and treated as its region. Choose the zones nodes use with NodePool requirements.
-- **`controller.priorityClassName`**: The chart default, `gmp-critical`, exists only on GKE. Set a priority class that exists in your cluster.
 - **`credentials.enabled=false`**: Use this when the controller authenticates through the metadata server of the VM it runs on. Otherwise, supply a service account key as described in [Alternative: service account keys](getting-started/installation.md#alternative-service-account-keys).
 
 The controller fails to start in self-hosted mode if `defaultNodePoolTemplateName` is set, because there are no GKE node pools to pin. See [Settings](settings.md) for the `PROVISION_MODE` environment variable and `--provision-mode` flag.
