@@ -311,7 +311,9 @@ spec:
 
 `spec.template.spec.terminationGracePeriod` sets the maximum time Karpenter waits for pods to drain before force-deleting them during disruption. Overrides the pod's own `terminationGracePeriodSeconds` when set.
 
-Karpenter limits the drain to 90 seconds when a node gets a Spot preemption notice or its kubelet reports a shutdown. The limit applies even when `terminationGracePeriod` is longer or unset. A shorter `terminationGracePeriod` still applies. See [Spot preemption notice](spot-preemption.md).
+Karpenter sets a drain deadline 90 seconds out when a node gets a Spot preemption notice or its kubelet reports a shutdown. The kubelet case covers on-demand nodes too. This deadline replaces a longer or unset `terminationGracePeriod`. A shorter `terminationGracePeriod` still applies. Karpenter deletes the pods left on the node early enough for their `terminationGracePeriodSeconds` to end by the deadline. This includes pods kept by `karpenter.sh/do-not-disrupt` or a PodDisruptionBudget. A pod with a grace period of 90 seconds or more is deleted at once and gets about 90 seconds.
+
+The deadline does not keep the VM running. The VM can stop first when the GCENodeClass sets `preemptionNoticeDuration` under 120 seconds or not at all, or when Karpenter sees only the kubelet shutdown. See [Spot preemption notice](spot-preemption.md).
 
 ```yaml
 apiVersion: karpenter.sh/v1
