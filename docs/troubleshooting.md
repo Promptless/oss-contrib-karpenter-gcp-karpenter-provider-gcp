@@ -82,17 +82,19 @@ To fix it, do one of the following:
 
 ## Controller pods are not created
 
-If no Karpenter pods appear in `karpenter-system` after an install or upgrade, the pods were rejected at admission. List the rejections:
+If `kubectl get pods -n karpenter-system` shows no controller pod, the ReplicaSet could not create it. Read its events (for the optional node-problem-detector, describe its DaemonSet instead):
 
 ```sh
-kubectl get events -n karpenter-system --field-selector reason=FailedCreate
+kubectl describe replicaset -n karpenter-system -l app.kubernetes.io/name=karpenter
 ```
 
-The event message names the cause:
+The `FailedCreate` message names the cause:
 
-- `no PriorityClass with name gmp-critical was found`: chart releases before the `system-cluster-critical` default set `controller.priorityClassName` to `gmp-critical`, which only Google Managed Service for Prometheus creates. Upgrade the chart, or set `controller.priorityClassName` to a class that exists in the cluster.
-- `insufficient quota to match these scopes`: GKE admits `system-cluster-critical` and `system-node-critical` pods outside `kube-system` only when the namespace has a ResourceQuota for those classes. Set `resourceQuota.enabled=true`, or create the quota yourself.
-- `exceeded quota`: more pods use those classes than `resourceQuota.pods` allows. Raise `resourceQuota.pods`.
+| Message                                                                                                         | Cause and fix                                                                                                                                                                            |
+|-----------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `no PriorityClass with name <name> was found`                                                                   | `controller.priorityClassName` names a class that does not exist. Chart releases before the `system-cluster-critical` default used `gmp-critical`, which only Google Managed Service for Prometheus creates. Upgrade the chart, create the class, or set an existing one. |
+| `insufficient quota to match these scopes: [{PriorityClass In [system-node-critical system-cluster-critical]}]` | GKE found no ResourceQuota for `system-*-critical` pods in the namespace. Check `resourceQuota.enabled` and `kubectl get resourcequota -n karpenter-system`, or create your own quota.   |
+| `exceeded quota: <release>-critical-pods, requested: pods=1, used: pods=100, limited: pods=100`                 | You set `resourceQuota.pods` and the pods that use the `system-*-critical` classes, such as one node-problem-detector pod per Spot node, exceed it. Raise or unset `resourceQuota.pods`. |
 
 See [Controller PriorityClass](settings.md#controller-priorityclass).
 

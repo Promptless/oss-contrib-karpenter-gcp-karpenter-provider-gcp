@@ -4,6 +4,18 @@
 
 ## Unreleased
 
+### Controller PriorityClass defaults to `system-cluster-critical`
+
+`controller.priorityClassName` now defaults to `system-cluster-critical` instead of `gmp-critical`, and the chart creates a ResourceQuota (`karpenter-critical-pods` for a release named `karpenter`) in the release namespace, because GKE admits `system-*-critical` pods outside `kube-system` only when one exists. The controller no longer depends on Google Managed Service for Prometheus, whose operator creates `gmp-critical`. Anyone who installs the chart with the default class is affected: `helm upgrade` rolls the controller Deployment, and the pods run at priority 2000000000 instead of 1000000000. No action is required, and existing nodes are not changed.
+
+Check these things before upgrading:
+
+- **Your own `controller.priorityClassName`**: it still applies. The ResourceQuota is only needed for `system-node-critical` and `system-cluster-critical`; set `resourceQuota.enabled=false` if you use another class, install into `kube-system`, or manage the quota yourself. If you also enable the optional node-problem-detector outside `kube-system`, keep the quota or create your own one for `system-node-critical`, which its pods use; without it GKE rejects them and early Spot preemption notices stop.
+- **Whoever runs `helm upgrade`** needs permission to create a ResourceQuota in the release namespace. If you keep `gmp-critical`, set `controller.priorityClassName=gmp-critical` and `resourceQuota.enabled=false`, with the same node-problem-detector exception.
+- **Clusters that created `gmp-critical` by hand** can delete it once nothing uses it; the chart no longer references it.
+
+See [Controller PriorityClass](docs/settings.md#controller-priorityclass).
+
 ### Instance type memory follows what registered nodes report
 
 `VM_MEMORY_OVERHEAD_PERCENT` now estimates an instance type's memory only until a node of that type and boot image registers. After that, Karpenter uses the capacity the node reports, including from nodes registered before the upgrade, and computes percentage `evictionHard.memory.available` from it. If you raised the setting as a safety margin, that margin no longer applies to these types. `GCENodeClass`es that use the same image share the value, and the smallest one wins. No action is required, and existing nodes are not changed.
@@ -37,6 +49,15 @@ Nothing changes for clusters with Shielded GKE Nodes enabled: the `kubelet-nodep
 - The chart adds `create` on `subjectaccessreviews` to the controller's ClusterRole. If you manage RBAC yourself, add it. No GCP IAM change is needed.
 - New VMs carry a NodeClaim UID label and the claim records the VM ID in `karpenter.k8s.gcp/instance-numeric-id`. Claims and VMs created earlier have neither, so a legacy request for them stays pending, and an unlabelled VM is no longer adopted by a new claim (`InstanceIncarnationUnknown`). There is no backfill.
 - **Not validated** on real GKE: the legacy path (it has unit tests only), certificate rotation and drain-time re-enrollment. See [Proposal 0015](proposals/0015-gce-instance-bound-csr-approval.md).
+
+### Machine types that cannot attach a node class's disk category are no longer offered
+
+A `GCENodeClass` whose boot or data disks set a `category` (for example `pd-balanced`) is no longer offered machine types that cannot attach it (for example `n4`). Earlier releases offered them and the launch failed with HTTP 400 (`pd-balanced disk type cannot be used by n4-standard-2 machine type`), which was not treated as a capacity error, so Karpenter could keep choosing the same type. Disks without a `category` and machine families with no known disk compatibility are not affected.
+
+- **Check NodePools** whose machine types are all incompatible with their node class's disks: they now have no instance types instead of failing at launch. Change the disk `category` or the NodePool requirements.
+- **Hyperdisk Balanced on C2D, E2, N1, N2 and N2D** needs [enablement by Google](https://docs.cloud.google.com/compute/docs/disks/hyperdisks) that the API does not report, so these types stay offered. If Compute Engine refuses the disk, Karpenter skips that machine family and disk type for `UNSUPPORTED_CONFIGURATION_TTL` (`controller.settings.unsupportedConfigurationTTL`, default 1h) and tries the next type. For other disk types it skips only that machine type. The refusal counts as insufficient capacity, so the Spot to on-demand fallback still works.
+
+No configuration change is required.
 
 ## v0.9.0
 

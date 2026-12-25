@@ -59,7 +59,7 @@ The detector is the upstream [node-problem-detector chart](https://github.com/de
 | `node-problem-detector.priorityClassName` | `system-node-critical`             | Keeps it from being evicted off a node it is watching |
 | `node-problem-detector.resources`         | 10m CPU / 32Mi                     | Per-node cost                                         |
 
-GKE admits `system-node-critical` pods outside `kube-system` only with a ResourceQuota for that class, which the chart creates by default. If you set `resourceQuota.enabled=false`, create a quota that covers `system-node-critical` in the release namespace. The `resourceQuota.pods` limit counts the controller replicas and one detector pod per node. Raise it if the detector runs on more nodes than the limit leaves room for. See [Controller PriorityClass](settings.md#controller-priorityclass).
+`system-node-critical` pods outside `kube-system` need a ResourceQuota on GKE; the chart creates one without a pod limit by default. If you set `resourceQuota.enabled=false`, create a quota that covers `system-node-critical` in the release namespace. If you set `resourceQuota.pods`, it counts the controller replicas and one detector pod per node. See [Controller PriorityClass](settings.md#controller-priorityclass).
 
 The poll interval and request timeout live in the monitor config under `node-problem-detector.settings.custom_monitor_definitions`, defaulting to a check every 2 seconds with a 5 second timeout.
 
